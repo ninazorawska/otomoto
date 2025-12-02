@@ -2,6 +2,7 @@ import json
 import os
 import backoff
 import requests
+from pathlib import Path
 from typing import Dict, Any, List
 
 # --- SAFE IMPORT FOR LANGFUSE ---
@@ -33,12 +34,18 @@ class CarSearchService:
         else:
             print(f"[Service Init] LLM API key loaded.")
         
-        self.parse_system_prompt = (
-            "You are a helpful assistant that extracts structured search parameters from a user's car search query. "
-            "The search will be conducted on Standvirtual (Portugal). Output MUST be valid JSON. "
-            "Extract fields: brand, model, min_price, max_price, min_year, max_km, fuel, location. "
-            "Rules: If missing, use null. Convert 'k' to thousands. 'Gasolina'=Petrol, 'Gasoleo'=Diesel."
-        )
+        # --- LOAD PROMPT FROM FILE (WITH FALLBACK) ---
+        self.parse_system_prompt = self._load_prompt("car_query.txt")
+        
+        # Fallback if file load failed
+        if not self.parse_system_prompt:
+            print("[Service Init] Prompt file empty or missing. Using hardcoded fallback.")
+            self.parse_system_prompt = (
+                "You are a helpful assistant that extracts structured search parameters from a user's car search query. "
+                "The search will be conducted on Standvirtual. Output MUST be valid JSON. "
+                "Extract fields: brand, model, min_price, max_price, min_year, max_km, fuel, location. "
+                "Rules: If missing, use null. Convert 'k' to thousands."
+            )
 
         self.parse_schema = {
             "type": "OBJECT",
@@ -53,6 +60,36 @@ class CarSearchService:
                 "location": {"type": "STRING", "nullable": True}
             }
         }
+
+    def _load_prompt(self, filename: str) -> str:
+        """
+        Robustly resolves the path to the prompts folder and loads the file.
+        """
+        try:
+            # 1. Resolve path relative to this file (services/car_search_system.py)
+            current_dir = Path(__file__).parent.resolve()
+            # Go up one level to project root, then into prompts
+            project_root = current_dir.parent
+            file_path = project_root / "prompts" / filename
+            
+            print(f"[Service Init] Loading prompt from: {file_path}")
+
+            if not file_path.exists():
+                print(f"[Service Init] ❌ File not found at: {file_path}")
+                return ""
+
+            with open(file_path, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if content:
+                    print(f"[Service Init] ✅ Prompt loaded ({len(content)} chars).")
+                    return content
+                else:
+                    print(f"[Service Init] ⚠️ File found but empty: {filename}")
+                    return ""
+                    
+        except Exception as e:
+            print(f"[Service Init] Error loading prompt: {e}")
+            return ""
 
     def _call_gemini_structured(self, user_prompt, system_instruction, response_schema):
         if not self.api_key:
@@ -116,26 +153,15 @@ class CarSearchService:
 
     @observe(as_type="generation")
     def rank_and_annotate(self, user_query: str, results: list) -> list:
-        """
-        Re-orders the scraped results based on relevance to the user's query
-        and adds a personalized AI description to each.
-        """
-        if not self.api_key or not results:
-            return results 
-
-        # Limit to top 15 to avoid token limits/latency
+        if not self.api_key or not results: return results 
         cars_to_process = results[:15]
         
         system_instr = (
             "You are a personalized car shopping assistant. "
-            "I will give you a user's search query and a list of car listings. "
-            "Task 1: Re-order the list so the best matches for the query appear first. "
-            "Task 2: For each car, write a short 'ai_description' (1 sentence). "
-            "The description should sound like a recommendation, e.g., 'This is a 2019 model with very low mileage, making it a great deal.' "
-            "Return the output as a JSON object containing a list 'ranked_cars'."
+            "Re-order list so best matches appear first. "
+            "Write a short 'ai_description' (1 sentence) recommendation for each car."
         )
 
-        # Prepare simpler JSON for the LLM to save tokens
         simplified_input = [
             {"id": i, "title": c['title'], "price": c['price'], "year": c['year'], "km": c['km']} 
             for i, c in enumerate(cars_to_process)
@@ -161,7 +187,6 @@ class CarSearchService:
 
         try:
             processed_data = self._call_gemini_structured(prompt, system_instr, response_schema)
-            
             new_ordered_list = []
             for item in processed_data.get("ranked_cars", []):
                 original_index = item.get("original_id")
@@ -170,38 +195,30 @@ class CarSearchService:
                     car['ai_description'] = item.get("ai_description", "Matches your search criteria.")
                     new_ordered_list.append(car)
             
-            # Add any missing cars
             if len(new_ordered_list) < len(cars_to_process):
                 used_ids = {item.get("original_id") for item in processed_data.get("ranked_cars", [])}
                 for i, car in enumerate(cars_to_process):
                     if i not in used_ids:
                         car['ai_description'] = "Also found matching your criteria."
                         new_ordered_list.append(car)
-            
             return new_ordered_list
-
         except Exception as e:
             print(f"[rank_and_annotate] Error: {e}")
             return results 
 
     @observe(as_type="generation")
     def summarize_results(self, results: list, context_text: str = "") -> str:
-        """
-        Generates an immediate market analysis/summary of the search results.
-        """
-        if not self.api_key or not results:
-            return "Unable to generate summary."
+        if not self.api_key or not results: return "Unable to generate summary."
 
         system_instr = (
-            "You are a savvy car market expert. Review the provided car listings and generate a concise, valuable summary. "
-            "Highlight: 1. The price range (min/max/average). 2. The overall best value-for-money option. 3. Any potential red flags. "
-            "If document context is provided (e.g. insurance policy), briefly mention if these cars seem compatible."
+            "You are a savvy car market expert. Review the listings and generate a concise summary. "
+            "Highlight price range, best value option, and red flags. "
+            "Reference user document context if provided."
         )
         
         context_block = f"\n\nUSER CONTEXT (Insurance/Prefs):\n{context_text}\n" if context_text else ""
         results_sample = json.dumps(results[:15], indent=2)
-        
-        full_prompt = f"{context_block}\n\nMARKET DATA FOUND:\n{results_sample}\n\nPlease provide a market snapshot:"
+        full_prompt = f"{context_block}\n\nMARKET DATA:\n{results_sample}\n\nPlease provide a market snapshot:"
 
         try:
             payload = {
@@ -211,11 +228,7 @@ class CarSearchService:
             }
             headers = {'Content-Type': 'application/json'}
             response = requests.post(f"{self.api_url}?key={self.api_key}", headers=headers, data=json.dumps(payload))
-            
-            # Handle non-200 explicitly
-            if response.status_code != 200:
-                return "Error generating summary from AI."
-                
+            if response.status_code != 200: return "Error generating summary."
             return response.json().get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', 'Analysis unavailable.')
         except Exception as e:
             return f"Error summarizing: {e}"
